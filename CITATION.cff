@@ -1,8 +1,8 @@
 cff-version: 1.2.0
 message: "If you use this software, please cite the article and the archived release."
-title: "SGBDSP-EU27: a basin-resolved bi-level input–output model for EU water, energy, food and ecosystem planning"
-version: 1.0.0
-date-released: 2026-10-24
+title: "SGBDSP-EU27: an EU27 input–output planning model with basin–seasonal water limits"
+version: 1.1.0
+date-released: 2026-12-04
 license: MIT
 authors:
   - family-names: Zha

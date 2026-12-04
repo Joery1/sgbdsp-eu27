@@ -49,7 +49,11 @@ YEAR = 2017           # 2030: EU Reference 2020 baseline (calib2030.py)
 EFLOW = 0             # 1: e-flow limit WEI+ <= THETA replaces the phi supply rule (needs BASIN=1)
 THETA = 0.4           # maximum admissible WEI+ (EEA severe-stress threshold); 0.2 = presumptive standard
 INFRA = 0.2           # withdrawal capacity above the reference-year baseline
-CHANCE_ND = 1         # 1: grandfather 2017 abstraction in the summer reliability rows (non-deterioration)
+CHANCE_ND = 2         # abstraction grandfathered in the summer reliability rows (non-deterioration):
+                      # 2 (central): the 2030 reference abstraction; 1: the 2017 abstraction. Under 1 the reference itself can
+                      # violate a row, because fixed-share mapping scales every fragment with national growth; a binding row in
+                      # one small fragment then caps the country's whole agricultural withdrawal (diagnostic run only)
+                      # 0: no grandfathering
 CO2CAP = 0            # EU-wide cap on industry CO2 as a share of the baseline (0 = none; 1 = Ref2020 level)
 CO2CAP_POWER = 0      # cap on power/district-heat CO2 as a share of its baseline (0.814 = Fit-for-55 tightening)
 DESIGN = 1            # 1: 96-scenario design of the source paper; 2: 2030 design (3 reliability x 4 water options)
@@ -70,6 +74,20 @@ NATWEI_EEA = 1        # countries without a basin layer (Cyprus, Malta): 1 = EEA
                       # 0 = EXIOBASE 2017 withdrawal / Eurostat renewable resources (withdrawal-based, results before 2026-10-23)
 NATQ = 0              # 1 (with BASIN=0): national-quarterly rule for countries with a basin layer, the comparator between the
                       # national-annual and the sub-basin-quarterly resolution; Cyprus and Malta keep the national annual rule
+TARGET = 0            # basin-targeted efficient irrigation (needs BASIN=1): 0 = national saving spread over fragments with
+                      # fixed shares (central); 1 = Spain, 2 = every country with a basin layer: the saving is placed by fragment
+                      # (u_f, seasonal pattern of the fragment's agricultural use), sum_f u_f = national saving
+CO2PRICE = 0          # carbon price on power-sector CO2 in the leader objective, EUR per t (alternative to the CO2CAP_POWER cap)
+NATR = 0              # Spain water-baseline bridge test: 1 = national (and national-quarterly) renewable water = sum over Spain's
+                      # sea-outlet sub-basins of the EEA basin data (no double counting of inflow) instead of Eurostat;
+                      # 2 = Spain's sub-basin WEI+ rescaled so that the sea-outlet total equals the Eurostat national total
+PEN_UNIFORM = 0       # 1: one EU-wide penalty (EU agricultural VA per m3 of agricultural withdrawal) for every country
+TGTGROUP = 0          # 1 (with TARGET): fragment savings proportional to agricultural water within each river-basin group
+                      # (results/basins/fragment_river_groups.csv), i.e. targeting at river-basin-district level only
+IRRGREEN = 0          # 1: electricity for efficient irrigation is zero-carbon (on-farm PV / green tariff): the power-sector CO2
+                      # embodied in the IRR inputs is removed from the CO2 rows and objective; costs unchanged (upper bound)
+FRAGMULT = 1.0        # fragment cap on u_f as a multiple of its share of the national maximum saving (1 = the same 30%
+                      # adoption cap in every fragment; 5/3 = 50% adoption in a fragment)
 JOBS = 4
 SCALE = {}
 for a in sys.argv[1:]:
@@ -150,6 +168,10 @@ g_co2, g_co2_z = gE@LEE, gE@G+tech['dg']
 isP = np.isin(sec, list(range(95, 107))+[110])                 # power generation + district heat
 gP = gE*isP
 g_pow, g_pow_z = gP@LEE, gP@G+tech['dg']*isP[tnode]
+if IRRGREEN:
+    _irr = tech['name'] == 'IRR'
+    g_co2_z = g_co2_z-np.where(_irr, gP@G, 0.0)
+    g_pow_z = np.where(_irr, 0.0, g_pow_z)
 g_ep, g_ep_z = eE@LEE, eE@G
 r_co2, r_co2_z = d['r_co2'][iE], d['r_co2']@tech['D']       # RoW CO2 response (leakage)
 dom = d['dom']
@@ -160,6 +182,9 @@ if PEN_MODE == 1:
     pen = ((agg*(vE*food_nodes))@_xb)/np.maximum((agg*(oE*food_nodes))@_xb, 1e-9)   # agricultural VA per m3
 else:
     pen = gdp_c/W0                                           # bn EUR per Mm3
+if PEN_UNIFORM:
+    _xb = LEE@y0+cst
+    pen = np.full(C, float((vE*food_nodes)@_xb)/float((oE*food_nodes)@_xb))
 pen = pen*PEN_SCALE
 EP0, Emax = g_ep@y0+eE@cst, ECO_MAX*W0
 
@@ -236,6 +261,18 @@ _rfw = _rfw.assign(geo=_rfw.geo.replace({'EL': 'GR'})).groupby('geo').value.agg(
 R_nat = np.array([np.bincount(_fc_rows, _R*_sea, minlength=C)[i] if c in PHI_IMPUTED else
                   (_rfw.loc[c, 'mean'] if c in _rfw.index and _rfw.loc[c, 'count'] >= 10 else Rbar[i])
                   for i, c in enumerate(EU)])
+_R_sea = np.bincount(_fc_rows, _R*_sea, minlength=C)
+if NATR == 1:
+    R_nat[EU.index('ES')] = _R_sea[EU.index('ES')]
+elif NATR == 2:
+    # tighten Spain's basin layer: WEI+ x (sea-outlet R / Eurostat R), then rebuild the basin limits
+    _m = fc == EU.index('ES')
+    WEIb[_m] *= _R_sea[EU.index('ES')]/R_nat[EU.index('ES')]
+    phi_b = PHI*np.minimum(1, WEIb/0.4)
+    head_b = DELTA*np.maximum(0, 1-WEIb/0.4)
+    with np.errstate(divide='ignore', invalid='ignore'):
+        eco_lim = np.where(WEIb[..., None] > 0, base17_fq[..., None]*THETA*rlev/WEIb[..., None], np.inf)
+    cap_e = np.minimum(eco_lim, (base_fq*(1+INFRA))[..., None])
 WEI_nat = np.where(basin_c, np.divide(U_nat, R_nat, out=np.zeros(C), where=R_nat > 0), W17/Rbar)
 if NATWEI_EEA:
     # EEA WEI+ at country scale (release of January 2026): annual net consumption / annual renewable resources, mean 2002-2014
@@ -315,10 +352,27 @@ lo[mE] = hi[mE] = y0[mE]
 
 NW, NSB = (C*NG, NF*NQ*H) if BASIN else (0, 0)
 NNQ = C*NQ*H if (NATQ and not BASIN) else 0
-NV = nE+K+C+H*C+NW+NSB+NNQ+1
+# ---- basin-targeted irrigation (TARGET): fragment savings u_f replace the fixed-share spread of the direct IRR saving
+TGT_C = ([EU.index('ES')] if TARGET == 1 else sorted(set(fc.tolist())) if TARGET == 2 else []) if BASIN else []
+_irr_c = (tech['name'] == 'IRR')[None, :] & (cE[tnode][None, :] == np.array(TGT_C)[:, None]) if TGT_C else np.zeros((0, K), bool)
+TGT_C = [c for c, m in zip(TGT_C, _irr_c) if m.any()]
+TF = np.where(np.isin(fc, TGT_C))[0] if TGT_C else np.array([], int)        # targeted fragments
+NU = len(TF)
+if NU:
+    MwG_zc = MwG_zc.copy()
+    for c in TGT_C:
+        m = (tech['name'] == 'IRR') & (cE[tnode] == c)
+        MwG_zc[c*NG+0, m] -= dw_c[m]                                       # keep the indirect (input) water only
+    a_f = acoef[TF, :, 0].sum(1)                                           # fragment share of national agricultural water
+    s_fq = acoef[TF, :, 0]/np.where(a_f > 0, a_f, 1)[:, None]               # seasonal pattern of the fragment saving
+    _xr = (LEE@y0+cst)[tnode]
+    Smax_c = {c: float((-dw_c*tech['cap']*_xr)[(tech['name'] == 'IRR') & (cE[tnode] == c)].sum()) for c in TGT_C}
+    u_max = FRAGMULT*a_f*np.array([Smax_c[fc[f]] for f in TF])
+    u_pos = {f: j for j, f in enumerate(TF)}
+NV = nE+K+C+H*C+NW+NSB+NNQ+NU+1
 iy, iz, iEc, iS = 0, nE, nE+K, nE+K+C
 iW, iSB = iS+H*C, iS+H*C+NW
-iNQ, iL = iSB+NSB, iSB+NSB+NNQ
+iNQ, iU, iL = iSB+NSB, iSB+NSB+NNQ, iSB+NSB+NNQ+NU
 subnat = ~basin_c if (BASIN or NNQ) else np.ones(C, bool)                   # countries under the national annual rule
 pen_nq = (pen[:, None, None]*np.ones((C, NQ, H))*PR*basin_c[:, None, None]).ravel()
 pen_b = np.repeat(pen[fc], NQ*H).reshape(NF, NQ, H)*PR      # expected penalty per basin shortage unit
@@ -335,6 +389,8 @@ def vec(y=None, E=None, s=None, lam=0., z=None, sb=None, nq=None):
     return v
 
 C_UP = vec(y=g_gdp, z=g_gdp_z, s=-np.kron(PR, pen), sb=-pen_b.ravel() if BASIN else None, nq=-pen_nq if NNQ else None)
+if CO2PRICE:
+    C_UP = C_UP-CO2PRICE*1e-3*vec(y=g_pow, z=g_pow_z)                     # bn EUR per Mt = 1000 EUR per t
 C_FOOD = vec(y=g_food, z=g_food_z)
 C_CO2 = vec(y=g_co2, z=g_co2_z)
 if EFLOW:
@@ -355,7 +411,13 @@ else:
     C_ECO = vec(y=-g_ep/EP0, z=-g_ep_z/EP0, E=np.ones(C)/Emax.sum())
 OBJ = {'U': (C_UP, 1), 'L1': (C_FOOD, 1), 'L2': (C_CO2, -1), 'L3': (C_ECO, 1)}
 
+ROWTAG = {}                                                    # row positions of selected constraints (diagnostics)
+def _nrows(rows):
+    return sum(r.shape[0] for r in rows)
+
 def base_constraints(sc):
+    global ROWTAG
+    ROWTAG = {}
     alt = sc['alt']
     rows, rhs = [], []
     nat = subnat                                                 # national annual rule where no basin layer
@@ -381,10 +443,30 @@ def base_constraints(sc):
                     for g in range(NG):
                         r_.append(row); c_.append(iW+fc[f]*NG+g); v_.append(acoef[f, q, g])
                     r_ += [row, row]; c_ += [iEc+fc[f], iSB+(f*NQ+q)*H+h]; v_ += [share_fq[f, q], -1.0]
+                    if NU and f in u_pos:
+                        r_.append(row); c_.append(iU+u_pos[f]); v_.append(-s_fq[u_pos[f], q])
                     b_.append((cap_e[f, q, h] if EFLOW else
                                base_fq[f, q]*(1+head_b[f, q])*(1-phi_b[f, q]+phi_b[f, q]*rlev[f, q, h]))+alt_fq[f, q])
                     row += 1
         rows.append(csr_matrix((v_, (r_, c_)), shape=(row, NV))); rhs.append(np.array(b_))
+        if NU:
+            # sum of fragment savings = national direct IRR saving (consumption-equivalent), as two inequalities
+            A = np.zeros((len(TGT_C), NV))
+            for i, c in enumerate(TGT_C):
+                m = (tech['name'] == 'IRR') & (cE[tnode] == c)
+                A[i, iz:iz+K] = np.where(m, dw_c, 0.0)
+                A[i, iU+np.array([u_pos[f] for f in TF if fc[f] == c])] = 1.0
+            rows += [A, -A]; rhs += [np.zeros(len(TGT_C)), np.zeros(len(TGT_C))]
+            if TGTGROUP:
+                # within a river-basin group, saving proportional to agricultural water: u_f a_f0 - u_f0 a_f = 0
+                grp_ = pd.read_csv(HERE/'results/basins/fragment_river_groups.csv').set_index('frag').group
+                gr_rows = []
+                for gname, members in pd.Series([frags[f] for f in TF], index=range(NU)).groupby(lambda j: grp_[frags[TF[j]]]):
+                    js = [j for j in members.index if a_f[j] > 0]
+                    for j in js[1:]:
+                        r_ = np.zeros(NV); r_[iU+j] = a_f[js[0]]; r_[iU+js[0]] = -a_f[j]; gr_rows.append(r_)
+                if gr_rows:
+                    G_ = np.array(gr_rows); rows += [G_, -G_]; rhs += [np.zeros(len(gr_rows)), np.zeros(len(gr_rows))]
     if NNQ:
         # national x quarter x state: national quarterly withdrawal - s <= cap + a quarter of the alternative water
         for c in np.where(basin_c)[0]:
@@ -401,7 +483,7 @@ def base_constraints(sc):
             qr = dist.ppf(q, *par)/dist.mean(*par)
             if 0 < WEI_cq[r, 2] <= THETA:
                 lim = W17_cq[r, 2]*THETA*qr/WEI_cq[r, 2]
-                capc = min(max(lim, W17_cq[r, 2]) if CHANCE_ND else lim, W30_cq[r, 2]*(1+INFRA))+alt[r]/NQ
+                capc = min(max(lim, W30_cq[r, 2] if CHANCE_ND == 2 else W17_cq[r, 2]) if CHANCE_ND else lim, W30_cq[r, 2]*(1+INFRA))+alt[r]/NQ
                 A = np.zeros((1, NV)); A[0, iy:iy+nE] = Ay_cq[r, 2]; A[0, iz:iz+K] = Az_cq[r, 2]
                 rows.append(A); rhs.append(np.array([capc-Ac_cq[r, 2]]))
             continue
@@ -409,13 +491,14 @@ def base_constraints(sc):
             # national annual analogue of the summer basin rule below
             dist = getattr(stats, name)
             qr = dist.ppf(q, *par)/dist.mean(*par)
-            capc = min(max(W17[r]*THETA*qr/WEI_nat[r], W17[r]), W0[r]*(1+INFRA))+alt[r]
+            lim = W17[r]*THETA*qr/WEI_nat[r]
+            capc = min(max(lim, W0[r] if CHANCE_ND == 2 else W17[r]) if CHANCE_ND else lim, W0[r]*(1+INFRA))+alt[r]
             A = np.zeros((1, NV)); A[0, iy:iy+nE] = Mw[r]; A[0, iz:iz+K] = Mw_zc[r]; A[0, iEc+r] = 1
             rows.append(A); rhs.append(np.array([capc-dom[r]-Mw_c[r]]))
             continue
         if EFLOW:
             # summer (Q3) allocation in every basin of country c must respect the e-flow limit at the
-            # national drought quantile q (reliability 1-q); 2017 abstraction is grandfathered (WFD non-deterioration)
+            # national drought quantile q (reliability 1-q); reference abstraction is grandfathered (WFD non-deterioration)
             dist = getattr(stats, name)
             qr = dist.ppf(q, *par)/dist.mean(*par)
             r_, c_, v_, b_ = [], [], [], []
@@ -423,23 +506,30 @@ def base_constraints(sc):
             # basins enter through the penalised deficit instead
             for k_, f in enumerate(np.where((fc == r) & (WEIb[:, 2] <= THETA))[0]):
                 lim = base17_fq[f, 2]*THETA*qr/WEIb[f, 2] if WEIb[f, 2] > 0 else np.inf
-                capc = min(max(lim, base17_fq[f, 2]) if CHANCE_ND else lim, base_fq[f, 2]*(1+INFRA))
+                gf = base_fq[f, 2] if CHANCE_ND == 2 else base17_fq[f, 2]
+                capc = min(max(lim, gf) if CHANCE_ND else lim, base_fq[f, 2]*(1+INFRA))
                 for g in range(NG):
                     r_.append(k_); c_.append(iW+r*NG+g); v_.append(acoef[f, 2, g])
                 r_.append(k_); c_.append(iEc+r); v_.append(share_fq[f, 2])
+                if NU and f in u_pos:
+                    r_.append(k_); c_.append(iU+u_pos[f]); v_.append(-s_fq[u_pos[f], 2])
                 b_.append(capc+sc['desal'][r]*w_desal[f, 2]+sc['reuse'][r]*w_reuse[f, 2])
+            ROWTAG[f'chance_{c}'] = (_nrows(rows), k_+1, np.where((fc == r) & (WEIb[:, 2] <= THETA))[0])
             rows.append(csr_matrix((v_, (r_, c_)), shape=(k_+1, NV))); rhs.append(np.array(b_))
             continue
         cap = supply(getattr(stats, name).ppf(q, *par), alt[r], r)
         A = np.zeros((1, NV)); A[0, iy:iy+nE] = Mw[r]; A[0, iz:iz+K] = Mw_zc[r]; A[0, iEc+r] = 1
         rows.append(A); rhs.append(np.array([cap-dom[r]-Mw_c[r]]))
     A = np.zeros((1, NV)); A[0, iy:iy+nE] = -g_food; A[0, iz:iz+K] = -g_food_z
+    ROWTAG['food'] = (_nrows(rows), 1)
     rows.append(A); rhs.append(np.array([-FOOD_FLOOR*(g_food@y0)]))
     if CO2CAP:
         A = np.zeros((1, NV)); A[0, iy:iy+nE] = g_co2; A[0, iz:iz+K] = g_co2_z
+        ROWTAG['co2'] = (_nrows(rows), 1)
         rows.append(A); rhs.append(np.array([CO2CAP*(g_co2@y0+gE@cst)-gE@cst]))
     if CO2CAP_POWER:
         A = np.zeros((1, NV)); A[0, iy:iy+nE] = g_pow; A[0, iz:iz+K] = g_pow_z
+        ROWTAG['power'] = (_nrows(rows), 1)
         rows.append(A); rhs.append(np.array([CO2CAP_POWER*(g_pow@y0+gP@cst)-gP@cst]))
     if CAPBOUND:
         zb = [(0, c_*xr) for c_, xr in zip(tech['cap'], (LEE@y0+cst)[tnode])]
@@ -451,7 +541,8 @@ def base_constraints(sc):
         zb = [(0, None)]*K
     bounds = [(lo[i], hi[i]) for i in range(nE)] + zb + [(0, 0 if EFLOW else e) for e in Emax] \
            + [(0, None)]*(H*C) + [(0, 0)]
-    bounds = bounds[:iW] + [(0, None)]*(NW+NSB) + [(0, None) if basin_c[c] else (0, 0) for c in range(C) for _ in range(NQ*H) if NNQ] + [(0, 0)]
+    bounds = bounds[:iW] + [(0, None)]*(NW+NSB) + [(0, None) if basin_c[c] else (0, 0) for c in range(C) for _ in range(NQ*H) if NNQ] \
+           + ([(0, u) for u in u_max] if NU else []) + [(0, 0)]
     dense = [csr_matrix(r) if isinstance(r, np.ndarray) else r for r in rows]
     return svstack(dense).tocsr(), np.concatenate(rhs), bounds
 
@@ -602,6 +693,9 @@ def one(sc):
         prov_rows += [{**key, 'province': 'frag:'+frags[f], 'quarter': q+1, 'base': base_fq[f, q],
                        'shortage_L': sb[f, q, 0], 'exp_shortage': PR@sb[f, q]}
                       for f in range(NF) for q in range(NQ) if sb[f, q].max() > 1e-6]
+    if NU:
+        u = z[iU:iU+NU]
+        prov_rows += [{**key, 'province': 'irr:'+frags[f], 'base': u_max[j], 'tech_saved': u[j]} for j, f in enumerate(TF)]
     if NNQ:
         sn = z[iNQ:iNQ+NNQ].reshape(C, NQ, H)
         prov_rows += [{**key, 'province': 'natq:'+EU[c], 'quarter': q+1, 'base': W30_cq[c, q],

@@ -38,13 +38,16 @@ def ratio(c, u, par=None):
     return d.ppf(u, *p_)/d.mean(*p_)
 
 def groups(levels):
-    """fragment index sets per country: compliant without / with the 2017 provision, over the limit (Q3 WEI+ > theta)"""
+    """fragment index sets per country: compliant without / with the grandfathering provision (limit raised to the
+    protected abstraction: the 2030 reference under CHANCE_ND=2, 2017 under CHANCE_ND=1), over the limit (Q3 WEI+ > theta)"""
     out = {}
+    gfl = M.base_fq[:, 2] if M.CHANCE_ND == 2 else M.base17_fq[:, 2]
     for c in JOINT:
         i = M.EU.index(c); f = np.where(M.fc == i)[0]; w = M.WEIb[f, 2]
         qr = ratio(c, levels[c])
         comp = f[(w <= M.THETA) & (w > 0)]
-        gf = comp[M.WEIb[comp, 2] > M.THETA*qr]                                      # limit raised to 2017 abstraction
+        lim = M.base17_fq[comp, 2]*M.THETA*qr/M.WEIb[comp, 2]
+        gf = comp[lim < gfl[comp]] if M.CHANCE_ND else comp[:0]                      # limit raised to the protected level
         out[c] = dict(free=np.setdiff1d(comp, gf), grandfathered=gf, over=f[w > M.THETA])
     return out
 
